@@ -16,9 +16,12 @@ db.exec(`
     user_id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     avatar TEXT NOT NULL,
-    coins INTEGER NOT NULL DEFAULT 250,
+    coins INTEGER NOT NULL DEFAULT 0,
     xp INTEGER NOT NULL DEFAULT 0,
     level INTEGER NOT NULL DEFAULT 1,
+    games_played INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    achievements TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
   );
 
@@ -36,15 +39,25 @@ db.exec(`
   );
 `);
 
-const getUser = db.prepare("SELECT * FROM users WHERE username = ?");
+ensureUserColumns();
+resetExistingUsers();
+
+const getUserByUsername = db.prepare("SELECT * FROM users WHERE username = ?");
 const getUserById = db.prepare("SELECT * FROM users WHERE user_id = ?");
-const insertUser = db.prepare(`
-  INSERT INTO users (user_id, username, avatar, coins, xp, level, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?)
+const listHistoryByUser = db.prepare(`
+  SELECT room_code, game_key, username, role, winning_team, coins_awarded, xp_awarded, created_at
+  FROM match_history
+  WHERE user_id = ?
+  ORDER BY id DESC
+  LIMIT 12
 `);
-const updateRewards = db.prepare(`
+const insertUser = db.prepare(`
+  INSERT INTO users (user_id, username, avatar, coins, xp, level, games_played, wins, achievements, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const updateUserProgress = db.prepare(`
   UPDATE users
-  SET coins = coins + ?, xp = xp + ?, level = ?
+  SET coins = ?, xp = ?, level = ?, games_played = ?, wins = ?, achievements = ?
   WHERE user_id = ?
 `);
 const insertMatch = db.prepare(`
@@ -54,10 +67,62 @@ const insertMatch = db.prepare(`
     (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
+function ensureUserColumns() {
+  const existing = db.prepare("PRAGMA table_info(users)").all();
+  const columns = new Set(existing.map((column) => column.name));
+  const addColumn = (name, definition) => {
+    if (!columns.has(name)) {
+      db.exec(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+    }
+  };
+
+  addColumn("coins", "INTEGER NOT NULL DEFAULT 0");
+  addColumn("xp", "INTEGER NOT NULL DEFAULT 0");
+  addColumn("level", "INTEGER NOT NULL DEFAULT 1");
+  addColumn("games_played", "INTEGER NOT NULL DEFAULT 0");
+  addColumn("wins", "INTEGER NOT NULL DEFAULT 0");
+  addColumn("achievements", "TEXT NOT NULL DEFAULT '[]'");
+}
+
+function resetExistingUsers() {
+  db.exec(`
+    UPDATE users
+    SET coins = 0,
+        xp = 0,
+        level = 1,
+        games_played = COALESCE(games_played, 0),
+        wins = COALESCE(wins, 0),
+        achievements = COALESCE(achievements, '[]')
+  `);
+}
+
 function avatarFor(username) {
   const colors = ["#DC2626", "#F2C014", "#2E9BD6", "#6E6E6E", "#313131"];
   const charTotal = [...username].reduce((sum, char) => sum + char.charCodeAt(0), 0);
   return colors[charTotal % colors.length];
+}
+
+function parseAchievements(value) {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function computeLevel(xp) {
+  return Math.floor(Number(xp || 0) / 500) + 1;
+}
+
+function computeAchievements(user) {
+  const badges = [];
+  if ((user.games_played || 0) >= 1) badges.push("First Match");
+  if ((user.wins || 0) >= 1) badges.push("First Win");
+  if ((user.games_played || 0) >= 5) badges.push("Five Games");
+  if ((user.wins || 0) >= 3) badges.push("Triple Threat");
+  if ((user.xp || 0) >= 1000) badges.push("XP Hunter");
+  return badges;
 }
 
 export function normalizeUsername(username) {
@@ -73,7 +138,7 @@ export function getOrCreateUser(username) {
     throw new Error("Username is required.");
   }
 
-  const existing = getUser.get(clean);
+  const existing = getUserByUsername.get(clean);
   if (existing) {
     return existing;
   }
@@ -82,11 +147,15 @@ export function getOrCreateUser(username) {
     user_id: randomUUID(),
     username: clean,
     avatar: avatarFor(clean),
-    coins: 250,
+    coins: 0,
     xp: 0,
     level: 1,
+    games_played: 0,
+    wins: 0,
+    achievements: "[]",
     created_at: new Date().toISOString(),
   };
+
   insertUser.run(
     user.user_id,
     user.username,
@@ -94,31 +163,71 @@ export function getOrCreateUser(username) {
     user.coins,
     user.xp,
     user.level,
+    user.games_played,
+    user.wins,
+    user.achievements,
     user.created_at,
   );
+
   return user;
 }
 
+export function getUserProfile(userId) {
+  return getUserById.get(userId) || null;
+}
+
+export function listUserHistory(userId) {
+  return listHistoryByUser.all(userId);
+}
+
 export function publicProfile(user) {
+  if (!user) {
+    return null;
+  }
+
   return {
     userId: user.user_id,
     username: user.username,
     avatar: user.avatar,
-    coins: user.coins,
-    xp: user.xp,
-    level: user.level,
+    coins: Number(user.coins || 0),
+    xp: Number(user.xp || 0),
+    level: Number(user.level || computeLevel(user.xp)),
+    gamesPlayed: Number(user.games_played || 0),
+    wins: Number(user.wins || 0),
+    achievements: parseAchievements(user.achievements),
+    createdAt: user.created_at,
   };
 }
 
-export function awardUser({ userId, coins, xp }) {
-  const row = getUserById.get(userId);
-  if (!row) {
+export function awardGameResult({ userId, coins, xp, won }) {
+  const user = getUserById.get(userId);
+  if (!user) {
     return null;
   }
 
-  const nextXp = row.xp + xp;
-  const nextLevel = Math.max(1, Math.floor(nextXp / 100) + 1);
-  updateRewards.run(coins, xp, nextLevel, userId);
+  const nextCoins = Number(user.coins || 0) + coins;
+  const nextXp = Number(user.xp || 0) + xp;
+  const nextGamesPlayed = Number(user.games_played || 0) + 1;
+  const nextWins = Number(user.wins || 0) + (won ? 1 : 0);
+  const nextAchievements = JSON.stringify(computeAchievements({
+    ...user,
+    coins: nextCoins,
+    xp: nextXp,
+    games_played: nextGamesPlayed,
+    wins: nextWins,
+  }));
+  const nextLevel = computeLevel(nextXp);
+
+  updateUserProgress.run(
+    nextCoins,
+    nextXp,
+    nextLevel,
+    nextGamesPlayed,
+    nextWins,
+    nextAchievements,
+    userId,
+  );
+
   return getUserById.get(userId);
 }
 

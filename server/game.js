@@ -25,8 +25,29 @@ export const DEFAULT_SETTINGS = {
   voteSeconds: 60,
 };
 
+export function calculateReward(result) {
+  let coins = 0;
+  let xp = 0;
+
+  if (result.survived) {
+    coins += 30;
+    xp += 100;
+  }
+
+  if (result.won) {
+    coins += 70;
+    xp += 200;
+  }
+
+  coins += Math.min(result.score * 2, 100);
+  xp += Math.min(result.score * 5, 250);
+
+  return { coins, xp };
+}
+
 export function publicRoom(room) {
   const aliveCount = room.players.filter((player) => player.alive).length;
+  const readyPlayers = room.players.filter((player) => player.ready).length;
   const needed = Math.max(0, 5 - room.players.length);
   const canStart = room.phase === PHASES.HOLDING_CELL && room.players.length >= 5;
 
@@ -47,7 +68,9 @@ export function publicRoom(room) {
     })),
     hostId: room.hostId,
     settings: room.settings,
+    status: room.phase === PHASES.HOLDING_CELL ? "Lobby" : room.phase,
     canStart,
+    readyPlayers,
     startBlockReason: canStart
       ? ""
       : `Need at least 5 players to start (${needed} more needed)`,
@@ -72,6 +95,7 @@ export function buildRoom(roomCode, hostProfile) {
       investigate: new Map(),
     },
     phaseTimer: null,
+    timerInterval: null,
     phaseEndsAt: null,
     lastNightRemovedId: null,
     rewards: {},
@@ -212,6 +236,13 @@ export function resetNightActions(room) {
     protect: new Map(),
     investigate: new Map(),
   };
+}
+
+export function clearRoomTimers(room) {
+  clearTimeout(room.phaseTimer);
+  clearInterval(room.timerInterval);
+  room.phaseTimer = null;
+  room.timerInterval = null;
 }
 
 export function publicTally(votes) {

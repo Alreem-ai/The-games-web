@@ -3,12 +3,16 @@ import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { Server } from "socket.io";
 import {
-  awardUser,
+  awardGameResult,
   getOrCreateUser,
+  getUserProfile,
+  listUserHistory,
   publicProfile,
   recordMatch,
 } from "./db.js";
 import {
+  calculateReward,
+  clearRoomTimers,
   PHASES,
   ROLES,
   TEAMS,
@@ -38,8 +42,24 @@ const io = new Server(server, {
 
 const rooms = new Map();
 const socketState = new Map();
+const onlineSockets = new Set();
 
 app.use(express.json());
+app.use((req, res, next) => {
+  const allowedOrigins = new Set(["http://127.0.0.1:5173", "http://localhost:5173"]);
+  const origin = req.headers.origin;
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, rooms: rooms.size });
@@ -54,7 +74,26 @@ app.post("/api/auth/guest", (req, res) => {
   }
 });
 
+app.get("/api/profile/:userId", (req, res) => {
+  const user = getUserProfile(req.params.userId);
+  if (!user) {
+    res.status(404).json({ error: "Profile not found." });
+    return;
+  }
+
+  res.json({
+    profile: publicProfile(user),
+    history: listUserHistory(req.params.userId).map((entry) => ({
+      ...entry,
+      won: roleTeam(entry.role) === entry.winning_team,
+    })),
+  });
+});
+
 io.on("connection", (socket) => {
+  onlineSockets.add(socket.id);
+  broadcastOnline();
+
   socket.on("room:create", ({ username }, ack) => {
     try {
       const profile = publicProfile(getOrCreateUser(username));
@@ -101,6 +140,20 @@ io.on("connection", (socket) => {
   });
 
   socket.on("room:leave", () => leaveRoom(socket));
+
+  socket.on("room:start", () => {
+    const { room, player } = getContext(socket);
+    if (!room || !player || player.userId !== room.hostId) {
+      socket.emit("error:message", "Only the host can start the game.");
+      return;
+    }
+    if (room.players.length < 5) {
+      socket.emit("error:message", publicRoom(room).startBlockReason);
+      broadcastRoom(room);
+      return;
+    }
+    startGame(room);
+  });
 
   socket.on("game:start", () => {
     const { room, player } = getContext(socket);
@@ -165,9 +218,20 @@ io.on("connection", (socket) => {
     const { room, player } = getContext(socket);
     if (room && player) {
       player.connected = false;
-      broadcastRoom(room);
+      const connectedPlayers = room.players.filter((candidate) => candidate.connected);
+      if (!connectedPlayers.length) {
+        clearRoomTimers(room);
+        rooms.delete(room.roomCode);
+      } else {
+        if (player.userId === room.hostId) {
+          room.hostId = connectedPlayers[0].userId;
+        }
+        broadcastRoom(room);
+      }
     }
     socketState.delete(socket.id);
+    onlineSockets.delete(socket.id);
+    broadcastOnline();
   });
 });
 
@@ -189,7 +253,7 @@ function leaveRoom(socket) {
 
   const connectedPlayers = room.players.filter((candidate) => candidate.connected);
   if (!connectedPlayers.length) {
-    clearTimeout(room.phaseTimer);
+    clearRoomTimers(room);
     rooms.delete(room.roomCode);
     return;
   }
@@ -206,7 +270,9 @@ function startGame(room) {
   room.day = 0;
   room.votes = new Map();
   resetNightActions(room);
+  clearRoomTimers(room);
   broadcastRoom(room);
+  io.to(room.roomCode).emit("room:start", publicRoom(room));
 
   for (const player of room.players) {
     io.to(player.socketId).emit("role:assigned", {
@@ -222,6 +288,7 @@ function beginLockdown(room) {
   room.day += 1;
   room.votes = new Map();
   resetNightActions(room);
+  clearRoomTimers(room);
   setPhase(room, PHASES.LOCKDOWN, room.settings.lockdownSeconds, () => {
     const removedId = resolveNight(room);
     const investigations = getInvestigationResults(room);
@@ -263,7 +330,7 @@ function beginVote(room) {
 }
 
 function finishGame(room, winningTeam) {
-  clearTimeout(room.phaseTimer);
+  clearRoomTimers(room);
   room.phase = PHASES.GAME_OVER;
   room.phaseEndsAt = null;
   const allRoles = room.players.map((player) => ({
@@ -276,39 +343,59 @@ function finishGame(room, winningTeam) {
   const rewards = {};
   for (const player of room.players) {
     const won = roleTeam(player.role) === winningTeam;
-    const coins = won ? 80 : 35;
-    const xp = won ? 65 : 30;
-    const updated = awardUser({ userId: player.userId, coins, xp });
-    rewards[player.userId] = { coins, xp, won };
+    const survived = Boolean(player.alive);
+    const score = Math.min(room.day * 25 + (won ? 30 : 0) + (survived ? 20 : 0), 100);
+    const reward = calculateReward({ survived, won, score });
+    const updated = awardGameResult({ userId: player.userId, coins: reward.coins, xp: reward.xp, won });
+    rewards[player.userId] = { ...reward, won, survived, score };
     recordMatch({
       roomCode: room.roomCode,
       userId: player.userId,
       username: player.username,
       role: player.role,
       winningTeam,
-      coins,
-      xp,
+      coins: reward.coins,
+      xp: reward.xp,
     });
     if (updated && player.socketId) {
       io.to(player.socketId).emit("profile:update", publicProfile(updated));
     }
   }
 
+  io.to(room.roomCode).emit("game:result", { winningTeam, allRoles, rewards });
   io.to(room.roomCode).emit("game:over", { winningTeam, allRoles, rewards });
   broadcastRoom(room);
 }
 
 function setPhase(room, phase, seconds, onEnd) {
-  clearTimeout(room.phaseTimer);
+  clearRoomTimers(room);
   room.phase = phase;
   room.phaseEndsAt = Date.now() + seconds * 1000;
   broadcastRoom(room);
+  io.to(room.roomCode).emit("game:phase", { phase, endsAt: room.phaseEndsAt });
   io.to(room.roomCode).emit("phase:change", { phase, endsAt: room.phaseEndsAt });
+  emitTimer(room);
   room.phaseTimer = setTimeout(onEnd, seconds * 1000);
+  room.timerInterval = setInterval(() => {
+    emitTimer(room);
+    if (Date.now() >= room.phaseEndsAt) {
+      clearInterval(room.timerInterval);
+      room.timerInterval = null;
+    }
+  }, 1000);
 }
 
 function broadcastRoom(room) {
   io.to(room.roomCode).emit("room:update", publicRoom(room));
+}
+
+function broadcastOnline() {
+  io.emit("online:update", { count: onlineSockets.size });
+}
+
+function emitTimer(room) {
+  const remaining = room.phaseEndsAt ? Math.max(0, Math.ceil((room.phaseEndsAt - Date.now()) / 1000)) : 0;
+  io.to(room.roomCode).emit("game:timer", { phase: room.phase, endsAt: room.phaseEndsAt, remaining });
 }
 
 function emitChat(room, event, player, text) {

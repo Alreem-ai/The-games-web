@@ -4,7 +4,8 @@ import { io } from "socket.io-client";
 import logoMark from "../assets/powr-logo.svg";
 import "./styles.css";
 
-const socket = io("/", { autoConnect: false });
+const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:3004";
+const socket = io(API_BASE, { autoConnect: false });
 const LIVE_GAME = {
   title: "The Quiet Hour",
   subtitle: "The Lockup",
@@ -89,36 +90,21 @@ const SPOTLIGHT_GAMES = [
   },
 ];
 
-const HUB_STATS = [
-  { label: "Coins", value: "2,450" },
-  { label: "XP", value: "12,540" },
-  { label: "Online", value: "18" },
-  { label: "Active Rooms", value: "4" },
-];
-
-const HUB_ACTIVITY = [
-  { title: "Holding Cell created", detail: "Room J7K2QF", time: "just now" },
-  { title: "Profile synced", detail: "Shared wallet loaded", time: "2m ago" },
-  { title: "Game spotlight opened", detail: "The Quiet Hour", time: "5m ago" },
-  { title: "Invite copied", detail: "Invite link generated", time: "8m ago" },
-];
-
-const HUB_FRIENDS = [
-  { name: "Mika", status: "In Lobby" },
-  { name: "Rae", status: "Ready" },
-  { name: "Nova", status: "Online" },
-  { name: "Jett", status: "Away" },
-];
-
 function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("games-web-theme") || "dark");
-  const [profile, setProfile] = useState(() => readJson("games-web-profile"));
-  const [username, setUsername] = useState(profile?.username || "");
+  const [cachedProfile] = useState(() => normalizeProfile(readJson("games-web-profile")));
+  const [profile, setProfile] = useState(() => cachedProfile);
+  const [username, setUsername] = useState(cachedProfile?.username || "");
+  const [page, setPage] = useState("home");
   const [room, setRoom] = useState(null);
   const [role, setRole] = useState(null);
-  const [phase, setPhase] = useState({ phase: "HOLDING_CELL", endsAt: null });
+  const [phase, setPhase] = useState({ phase: "HOLDING_CELL", endsAt: null, remaining: 0 });
   const [codeInput, setCodeInput] = useState(roomCodeFromPath());
   const [message, setMessage] = useState("");
+  const [onlineCount, setOnlineCount] = useState(0);
+  const [profileHistory, setProfileHistory] = useState([]);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [activityLog, setActivityLog] = useState([]);
   const [nightResult, setNightResult] = useState(null);
   const [investigation, setInvestigation] = useState(null);
   const [dayChat, setDayChat] = useState([]);
@@ -139,13 +125,29 @@ function App() {
   useEffect(() => {
     socket.connect();
 
+    socket.on("online:update", ({ count }) => setOnlineCount(count));
     socket.on("room:update", (nextRoom) => {
       setRoom(nextRoom);
-      setPhase({ phase: nextRoom.phase, endsAt: nextRoom.endsAt });
+      setPhase((current) => ({
+        ...current,
+        phase: nextRoom.phase,
+        endsAt: nextRoom.endsAt,
+      }));
     });
     socket.on("role:assigned", (payload) => setRole(payload));
+    socket.on("room:start", () => {
+      setPage("room");
+    });
+    socket.on("game:phase", (payload) => {
+      setPhase((current) => ({ ...current, ...payload }));
+      logActivity("Phase changed", `${payload.phase}`);
+      setMessage("");
+    });
+    socket.on("game:timer", (payload) => {
+      setPhase((current) => ({ ...current, ...payload }));
+    });
     socket.on("phase:change", (payload) => {
-      setPhase(payload);
+      setPhase((current) => ({ ...current, ...payload }));
       setMessage("");
     });
     socket.on("night:resolved", ({ removedId }) => setNightResult(removedId));
@@ -154,24 +156,39 @@ function App() {
     socket.on("chat:syndicate", (payload) => setSyndicateChat((items) => [...items, payload]));
     socket.on("vote:update", ({ tally }) => setVoteTally(tally));
     socket.on("vote:result", (payload) => setMessage(voteResultText(payload)));
+    socket.on("game:result", (payload) => {
+      setGameOver(payload);
+      logActivity("Game complete", `${payload.winningTeam} won the match`);
+    });
     socket.on("game:over", setGameOver);
     socket.on("profile:update", (nextProfile) => {
       setProfile(nextProfile);
       localStorage.setItem("games-web-profile", JSON.stringify(nextProfile));
+      refreshProfile(nextProfile.userId);
     });
     socket.on("error:message", setMessage);
 
     return () => {
+      socket.off("online:update");
       socket.removeAllListeners();
       socket.disconnect();
     };
   }, []);
 
   useEffect(() => {
-    if (profile && codeInput && !room) {
+    if (profile?.userId) {
+      refreshProfile(profile.userId);
+    }
+    if (profile?.userId && codeInput && !room) {
       joinRoom(codeInput);
     }
-  }, [profile]);
+  }, [profile?.userId]);
+
+  useEffect(() => {
+    if (cachedProfile?.username && !cachedProfile.userId) {
+      bootstrapGuest(cachedProfile.username).catch((error) => setMessage(error.message));
+    }
+  }, [cachedProfile?.userId]);
 
   const me = room?.players.find((player) => player.userId === profile?.userId);
   const livingPlayers = room?.players.filter((player) => player.alive) || [];
@@ -188,19 +205,56 @@ function App() {
     });
   }, [searchQuery]);
 
+  async function refreshProfile(userId) {
+    setProfileLoading(true);
+    try {
+      const response = await fetch(`${API_BASE}/api/profile/${userId}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not load profile.");
+      setProfile(data.profile);
+      setProfileHistory(data.history || []);
+      localStorage.setItem("games-web-profile", JSON.stringify(data.profile));
+    } catch (error) {
+      setMessage(error.message);
+    } finally {
+      setProfileLoading(false);
+    }
+  }
+
+  async function bootstrapGuest(nextUsername) {
+    const cleanUsername = String(nextUsername || "").trim();
+    if (!cleanUsername) {
+      return;
+    }
+
+    setUsername(cleanUsername);
+    const response = await fetch(`${API_BASE}/api/auth/guest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: cleanUsername }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || "Could not sign in.");
+    }
+    setProfile(data);
+    localStorage.setItem("games-web-profile", JSON.stringify(data));
+    await refreshProfile(data.userId);
+  }
+
+  function logActivity(title, detail) {
+    setActivityLog((current) => [
+      { id: crypto.randomUUID(), title, detail, time: "now" },
+      ...current,
+    ].slice(0, 8));
+  }
+
   async function signIn(event) {
     event.preventDefault();
     setMessage("");
     try {
-      const response = await fetch("/api/auth/guest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not sign in.");
-      setProfile(data);
-      localStorage.setItem("games-web-profile", JSON.stringify(data));
+      await bootstrapGuest(username);
+      setPage("home");
     } catch (error) {
       setMessage(error.message);
     }
@@ -209,26 +263,32 @@ function App() {
   function createRoom() {
     setMessage("");
     resetMatchState();
+    setPage("room");
     socket.emit("room:create", { username: profile.username }, (reply) => {
       if (reply?.error) {
         setMessage(reply.error);
+        setPage("home");
         return;
       }
       window.history.replaceState(null, "", `/room/${reply.roomCode}`);
       setCodeInput(reply.roomCode);
+      logActivity("Room created", reply.roomCode);
     });
   }
 
   function joinRoom(code = codeInput) {
     setMessage("");
     resetMatchState();
+    setPage("room");
     socket.emit("room:join", { roomCode: code, username: profile.username }, (reply) => {
       if (reply?.error) {
         setMessage(reply.error);
+        setPage("home");
         return;
       }
       window.history.replaceState(null, "", `/room/${reply.roomCode}`);
       setCodeInput(reply.roomCode);
+      logActivity("Joined room", reply.roomCode);
     });
   }
 
@@ -236,7 +296,9 @@ function App() {
     socket.emit("room:leave");
     setRoom(null);
     resetMatchState();
+    setPage("home");
     window.history.replaceState(null, "", "/");
+    logActivity("Left room", "Returned to the hub");
   }
 
   function resetMatchState() {
@@ -283,10 +345,10 @@ function App() {
           <span>GAMES WEB</span>
         </a>
         <nav>
-          <a className="active" href="#hub">Home</a>
-          <a href="#games">Games</a>
-          <a href="#room">Room</a>
-          <a href="#profile">Profile</a>
+          <button className={page === "home" ? "active" : ""} type="button" onClick={() => setPage("home")}>Home</button>
+          <button className={page === "home" ? "active" : ""} type="button" onClick={() => setPage("home")}>Games</button>
+          <button className={room ? "active" : ""} type="button" onClick={() => room && setPage("room")}>Room</button>
+          <button className={page === "profile" ? "active" : ""} type="button" onClick={() => setPage("profile")}>Profile</button>
         </nav>
         <button className="theme-toggle" type="button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
           {theme === "dark" ? "Light Mode" : "Dark Mode"}
@@ -294,9 +356,18 @@ function App() {
       </aside>
 
       <main className="main">
-        <TopBar profile={profile} searchQuery={searchQuery} setSearchQuery={setSearchQuery} />
+        <TopBar profile={profile} searchQuery={searchQuery} setSearchQuery={setSearchQuery} onlineCount={onlineCount} />
         {message ? <p className="toast">{message}</p> : null}
-        {!room ? (
+        {!room && page === "profile" ? (
+          <ProfilePage
+            profile={profile}
+            history={profileHistory}
+            loading={profileLoading}
+            onlineCount={onlineCount}
+            createRoom={createRoom}
+            setPage={setPage}
+          />
+        ) : !room ? (
           <Hub
             codeInput={codeInput}
             setCodeInput={setCodeInput}
@@ -308,6 +379,11 @@ function App() {
             setSelectedGameId={setSelectedGameId}
             filteredGames={filteredGames}
             searchQuery={searchQuery}
+            profile={profile}
+            onlineCount={onlineCount}
+            room={room}
+            activityLog={activityLog}
+            history={profileHistory}
           />
         ) : (
           <RoomView
@@ -335,8 +411,8 @@ function App() {
   );
 }
 
-function TopBar({ profile, searchQuery, setSearchQuery }) {
-  const xpProgress = Math.min(100, profile.xp % 100);
+function TopBar({ profile, searchQuery, setSearchQuery, onlineCount }) {
+  const xpProgress = Math.min(100, (profile.xp % 500) / 5);
   return (
     <header className="topbar" id="profile">
       <label className="search">
@@ -350,7 +426,7 @@ function TopBar({ profile, searchQuery, setSearchQuery }) {
       <div className="account-strip">
         <span className="pill coin-pill"><span className="coin-icon">P</span>{profile.coins.toLocaleString()}</span>
         <span className="pill xp">XP {profile.xp.toLocaleString()}<i style={{ width: `${xpProgress}%` }} /></span>
-        <span className="pill online-pill"><span className="dot" />18 Online</span>
+        <span className="pill online-pill"><span className="dot" />{onlineCount.toLocaleString()} Online</span>
         <span className="avatar" style={{ background: profile.avatar }}>{profile.username[0]}</span>
         <button className="chevron-pill" type="button" aria-label="Profile menu">⌄</button>
       </div>
@@ -369,10 +445,36 @@ function Hub({
   setSelectedGameId,
   filteredGames,
   searchQuery,
+  profile,
+  onlineCount,
+  room,
+  activityLog,
+  history,
 }) {
   const slide = HUB_SLIDES[activeSlide] || HUB_SLIDES[0];
   const nextSlide = () => setActiveSlide((index) => (index + 1) % HUB_SLIDES.length);
   const prevSlide = () => setActiveSlide((index) => (index - 1 + HUB_SLIDES.length) % HUB_SLIDES.length);
+  const hubStats = [
+    { label: "Coins", value: profile.coins.toLocaleString() },
+    { label: "XP", value: profile.xp.toLocaleString() },
+    { label: "Level", value: profile.level.toLocaleString() },
+    { label: "Online", value: onlineCount.toLocaleString() },
+  ];
+  const feed = activityLog.length ? activityLog : history.slice(0, 4).map((entry) => ({
+    id: `${entry.room_code}-${entry.created_at}`,
+    title: `Match in ${entry.room_code}`,
+    detail: `${entry.username} · ${entry.role} · ${entry.winning_team}`,
+    time: timeAgo(entry.created_at),
+  }));
+  const squad = room?.players?.length
+    ? room.players.map((player) => ({
+        name: player.username,
+        status: player.isHost ? "Host" : player.ready ? "Ready" : player.connected ? "In Lobby" : "Away",
+      }))
+    : dedupeByName(history).map((entry) => ({
+        name: entry.username,
+        status: entry.won ? "Win" : "Played",
+      }));
 
   return (
     <>
@@ -442,13 +544,27 @@ function Hub({
             <ul className="detail-list">
               {selectedGame.stats.map((item) => <li key={item}>{item}</li>)}
             </ul>
+            {selectedGame.action ? <button className="primary-button detail-action" type="button" onClick={createRoom}>{selectedGame.action}</button> : null}
           </section>
           <section className="dashboard-panel">
-            <div className="section-row tight">
-              <h2>Platform Data</h2>
+            <div className="session-strip">
+              <div>
+                <h2>Platform Data</h2>
+                <p>Live wallet, presence, and room state from the backend.</p>
+              </div>
+              <div className="session-actions">
+                <input
+                  value={codeInput}
+                  onChange={(event) => setCodeInput(event.target.value.toUpperCase())}
+                  placeholder="Room code"
+                  maxLength={6}
+                />
+                <button type="button" onClick={() => joinRoom(codeInput)}>Join Room</button>
+                <button className="primary-button" type="button" onClick={createRoom}>Play Now</button>
+              </div>
             </div>
             <div className="stats-row">
-              {HUB_STATS.map((item) => (
+              {hubStats.map((item) => (
                 <article key={item.label} className="stat-card">
                   <span>{item.label}</span>
                   <strong>{item.value}</strong>
@@ -459,8 +575,8 @@ function Hub({
               <section className="mini-panel">
                 <h3>Recent Activity</h3>
                 <div className="feed-list">
-                  {HUB_ACTIVITY.map((item) => (
-                    <article key={item.title}>
+                  {feed.map((item) => (
+                    <article key={item.id}>
                       <strong>{item.title}</strong>
                       <span>{item.detail}</span>
                       <small>{item.time}</small>
@@ -469,9 +585,9 @@ function Hub({
                 </div>
               </section>
               <section className="mini-panel">
-                <h3>Friends Online</h3>
+                <h3>{room ? "Current Squad" : "Recent Players"}</h3>
                 <div className="friend-list">
-                  {HUB_FRIENDS.map((friend) => (
+                  {squad.map((friend) => (
                     <button key={friend.name} type="button" className="friend-chip">
                       <span className="friend-dot" />
                       <span>{friend.name}</span>
@@ -525,6 +641,76 @@ function GameCard({ game, live, onPlay, status, accent, onSelect }) {
   );
 }
 
+function ProfilePage({ profile, history, loading, onlineCount, createRoom, setPage }) {
+  const achievements = profile.achievements || [];
+  const winRate = profile.gamesPlayed ? Math.round((profile.wins / profile.gamesPlayed) * 100) : 0;
+  const stats = [
+    { label: "Coins", value: profile.coins.toLocaleString() },
+    { label: "XP", value: profile.xp.toLocaleString() },
+    { label: "Level", value: profile.level.toLocaleString() },
+    { label: "Games Played", value: profile.gamesPlayed.toLocaleString() },
+    { label: "Wins", value: profile.wins.toLocaleString() },
+    { label: "Win Rate", value: `${winRate}%` },
+  ];
+
+  return (
+    <section className="profile-page" aria-label="Profile">
+      <header className="profile-hero">
+        <div className="profile-mark" style={{ background: profile.avatar }}>
+          {profile.username[0]}
+        </div>
+        <div className="profile-copy">
+          <p className="eyebrow">Profile</p>
+          <h1>{profile.username}</h1>
+          <p>Coins, XP, level, wins, and match history are loaded from the backend.</p>
+        </div>
+        <div className="profile-actions">
+          <button className="primary-button" type="button" onClick={createRoom}>Play Now</button>
+          <button type="button" onClick={() => setPage("home")}>Back to Hub</button>
+        </div>
+      </header>
+
+      <div className="profile-stats-grid">
+        {stats.map((item) => (
+          <article key={item.label} className="stat-card profile-stat">
+            <span>{item.label}</span>
+            <strong>{item.value}</strong>
+          </article>
+        ))}
+      </div>
+
+      <div className="profile-panels">
+        <section className="mini-panel">
+          <div className="section-row tight">
+            <h2>Achievements</h2>
+            <span className="filter-chip">{loading ? "Loading" : `${onlineCount} Online`}</span>
+          </div>
+          <div className="badge-row">
+            {achievements.length ? achievements.map((badge) => (
+              <span key={badge} className="achievement-chip">{badge}</span>
+            )) : <p>No achievements yet. Play a few matches to unlock them.</p>}
+          </div>
+        </section>
+
+        <section className="mini-panel">
+          <div className="section-row tight">
+            <h2>Recent Matches</h2>
+          </div>
+          <div className="history-list">
+            {history.length ? history.map((entry) => (
+              <article key={`${entry.room_code}-${entry.created_at}`}>
+                <strong>{entry.room_code}</strong>
+                <span>{entry.role} · {entry.winning_team}</span>
+                <small>{entry.coins_awarded} coins · {entry.xp_awarded} XP · {timeAgo(entry.created_at)}</small>
+              </article>
+            )) : <p>No match history yet.</p>}
+          </div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
 function RoomView(props) {
   const { room, me, role, phase, leaveRoom, inviteUrl } = props;
   const phaseName = room.phase || phase.phase;
@@ -534,10 +720,10 @@ function RoomView(props) {
         <div>
           <p className="eyebrow">The Quiet Hour</p>
           <h1>{phaseTitle(phaseName)}</h1>
-          <p>Room {room.roomCode} · {room.players.length}/10 players</p>
+          <p>Room {room.roomCode} · {room.players.length}/10 players · {room.readyPlayers} ready · {room.status}</p>
         </div>
         <div className="room-actions">
-          <Timer endsAt={phase.endsAt} />
+          <Timer endsAt={phase.endsAt} remaining={phase.remaining} />
           <button type="button" onClick={() => copyInvite(inviteUrl)}>Invite Friend</button>
           <button type="button" onClick={leaveRoom}>Leave</button>
         </div>
@@ -742,13 +928,13 @@ function ChatPanel({ title, items, value, setValue, onSend }) {
   );
 }
 
-function Timer({ endsAt }) {
+function Timer({ endsAt, remaining }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(id);
   }, []);
-  const seconds = endsAt ? Math.max(0, Math.ceil((endsAt - now) / 1000)) : null;
+  const seconds = typeof remaining === "number" ? remaining : endsAt ? Math.max(0, Math.ceil((endsAt - now) / 1000)) : null;
   return <span className="timer">{seconds === null ? "No timer" : `${seconds}s`}</span>;
 }
 
@@ -769,6 +955,32 @@ function readJson(key) {
   } catch {
     return null;
   }
+}
+
+function normalizeProfile(profile) {
+  if (!profile || typeof profile !== "object") {
+    return null;
+  }
+
+  const userId = profile.userId || profile.user_id || null;
+  const username = profile.username ? String(profile.username).trim() : "";
+  if (!userId && !username) {
+    return null;
+  }
+
+  const coins = Number(profile.coins ?? 0);
+  const xp = Number(profile.xp ?? 0);
+  return {
+    ...profile,
+    userId,
+    username,
+    coins,
+    xp,
+    level: Number(profile.level ?? Math.floor(xp / 500) + 1),
+    gamesPlayed: Number(profile.gamesPlayed ?? profile.games_played ?? 0),
+    wins: Number(profile.wins ?? 0),
+    achievements: Array.isArray(profile.achievements) ? profile.achievements : [],
+  };
 }
 
 function roomCodeFromPath() {
@@ -809,6 +1021,27 @@ function voteResultText(payload) {
     return "The vote tied. No one was removed.";
   }
   return `The vote removed a player. Revealed role: ${payload.revealedRole}.`;
+}
+
+function dedupeByName(history) {
+  const seen = new Set();
+  return history.filter((entry) => {
+    if (seen.has(entry.username)) {
+      return false;
+    }
+    seen.add(entry.username);
+    return true;
+  });
+}
+
+function timeAgo(isoString) {
+  const delta = Date.now() - new Date(isoString).getTime();
+  const minutes = Math.max(1, Math.round(delta / 60000));
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
+  const hours = Math.round(minutes / 60);
+  return `${hours}h ago`;
 }
 
 createRoot(document.getElementById("root")).render(<App />);

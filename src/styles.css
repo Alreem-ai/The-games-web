@@ -186,18 +186,24 @@ a {
 }
 
 .sidebar nav a,
+.sidebar nav button,
 .theme-toggle {
+  width: 100%;
   min-height: 3.55rem;
   padding: 0.95rem 1rem;
   border: 1px solid transparent;
   border-radius: 1rem;
+  background: transparent;
   color: #e6e6e6;
   font-weight: 800;
   font-size: 1.02rem;
+  text-align: left;
 }
 
 .sidebar nav a.active,
 .sidebar nav a:hover,
+.sidebar nav button.active,
+.sidebar nav button:hover,
 .theme-toggle:hover {
   border-color: rgba(220, 38, 38, 0.45);
   background: rgba(220, 38, 38, 0.09);
@@ -207,6 +213,7 @@ a {
 .theme-toggle {
   margin-top: auto;
   text-align: left;
+  background: var(--panel-soft);
 }
 
 .theme-toggle::before {
@@ -881,6 +888,10 @@ a {
   list-style: none;
 }
 
+.detail-action {
+  margin-top: 1rem;
+}
+
 .detail-list li,
 .friend-chip {
   min-height: 2.4rem;
@@ -924,6 +935,43 @@ a {
   margin-top: 0.75rem;
 }
 
+.session-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.session-strip h2 {
+  margin: 0;
+}
+
+.session-strip p {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.session-actions input {
+  width: 9rem;
+  min-height: 3rem;
+  padding: 0 0.9rem;
+}
+
+.session-actions button {
+  min-height: 3rem;
+  padding: 0 1rem;
+}
+
 .feed-list,
 .friend-list {
   display: grid;
@@ -956,6 +1004,105 @@ a {
   gap: 0.6rem;
   width: 100%;
   text-align: left;
+}
+
+.profile-page {
+  display: grid;
+  gap: 1rem;
+}
+
+.profile-hero {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 1rem;
+  align-items: center;
+  padding: 1.2rem;
+  border: 1px solid var(--border);
+  border-radius: 1.2rem;
+  background: linear-gradient(180deg, rgba(21, 21, 21, 0.98), rgba(12, 12, 12, 0.98));
+  box-shadow: var(--shadow);
+}
+
+.profile-mark {
+  display: grid;
+  place-items: center;
+  width: 6rem;
+  height: 6rem;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 2rem;
+  font-weight: 1000;
+}
+
+.profile-copy h1 {
+  margin: 0;
+  font-size: clamp(2.2rem, 5vw, 3.6rem);
+  text-transform: uppercase;
+}
+
+.profile-copy p {
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+}
+
+.profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  justify-content: flex-end;
+}
+
+.profile-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.profile-panels {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 1rem;
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.achievement-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.4rem;
+  padding: 0 0.85rem;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.1);
+  color: #ff4f4f;
+  border: 1px solid rgba(220, 38, 38, 0.2);
+  font-weight: 900;
+}
+
+.history-list {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.history-list article {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  background: #181818;
+}
+
+.history-list strong {
+  text-transform: uppercase;
+}
+
+.history-list span,
+.history-list small {
+  color: var(--muted);
 }
 
 .friend-dot {
